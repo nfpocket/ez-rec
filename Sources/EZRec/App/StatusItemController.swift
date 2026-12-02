@@ -152,6 +152,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             .toolTip = "Choose Whole Screen, Window or Area"
         add(menu, "Record Microphone", #selector(toggleMic)).state = recorder.micEnabled ? .on : .off
         add(menu, "3-Second Countdown", #selector(toggleCountdown)).state = recorder.countdownEnabled ? .on : .off
+        add(menu, "Record Keystrokes", #selector(toggleKeys)).state = recorder.keysEnabled ? .on : .off
+        if recorder.keysNeedPermission {
+            add(menu, "Allow Keystroke Recording…", #selector(allowKeys), symbol: "exclamationmark.circle")
+        }
 
         menu.addItem(.separator())
 
@@ -200,6 +204,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     @objc private func revealFolder() { NSWorkspace.shared.open(ProjectStore.root) }
     @objc private func toggleMic() { recorder.micEnabled.toggle() }
     @objc private func toggleCountdown() { recorder.countdownEnabled.toggle() }
+    @objc private func toggleKeys() { recorder.keysEnabled.toggle() }
+    @objc private func allowKeys() {
+        recorder.askForKeyPermission()
+        onShowWindow()
+    }
     @objc private func toggleLogin() { LoginItem.set(!LoginItem.isEnabled) }
 
     @objc private func openRecent(_ sender: NSMenuItem) {

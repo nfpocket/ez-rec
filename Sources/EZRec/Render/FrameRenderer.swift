@@ -9,6 +9,7 @@ struct RenderSnapshot: @unchecked Sendable {
     var path: CursorPath
     var map: EditMap
     var displayPointWidth: Double
+    var keys: KeystrokeTrack = .empty
 }
 
 /// Thread-safe holder for the current snapshot. The editor swaps snapshots as
@@ -30,8 +31,8 @@ final class RenderState: @unchecked Sendable {
     }
 }
 
-/// Renders one output frame: source frame + smooth cursor + click effects,
-/// then the zoom "camera", then captions.
+/// Renders one output frame: source frame + smooth cursor + click and scroll
+/// effects, then the zoom "camera", then captions and keystrokes.
 final class FrameRenderer: @unchecked Sendable {
     let state: RenderState
     let overlays = OverlayCache()
@@ -81,6 +82,17 @@ final class FrameRenderer: @unchecked Sendable {
                 }
             }
 
+            if style.scrollEffect, let scroll = snap.path.scroll(at: s), scroll.strength > 0.01 {
+                let badge = overlays.scrollBadge(style: style, direction: scroll.direction, pixelsPerPoint: pxPerPoint)
+                let center = Self.scrollBadgeCenter(tip: pos, style: style, direction: scroll.direction, time: s,
+                                                    pixelsPerPoint: pxPerPoint, bounds: srcExtent)
+                let grow = 0.8 + 0.2 * scroll.strength
+                let b = badge.transformed(by: CGAffineTransform(translationX: -badge.extent.midX, y: -badge.extent.midY)
+                    .concatenating(CGAffineTransform(scaleX: grow, y: grow))
+                    .concatenating(CGAffineTransform(translationX: center.x, y: center.y)))
+                img = Self.fade(b, alpha: scroll.strength).composited(over: img)
+            }
+
             let cursor = overlays.cursor(style: style, pixelsPerPoint: pxPerPoint)
             let press = style.clickEffect ? snap.path.pressScale(at: s) : 1
             let c = cursor.image.transformed(by:
@@ -115,6 +127,7 @@ final class FrameRenderer: @unchecked Sendable {
         framed = framed.cropped(to: outRect)
 
         // --- Captions -----------------------------------------------------
+        var captionRect: CGRect?
         if project.captionStyle.enabled,
            let caption = project.captions.first(where: { s >= $0.start && s < $0.end }),
            !caption.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -130,6 +143,31 @@ final class FrameRenderer: @unchecked Sendable {
             let fadeOut = min(1, (caption.end - s) / 0.12)
             let positioned = bubble.transformed(by: CGAffineTransform(translationX: x.rounded(), y: y.rounded()))
             framed = Self.fade(positioned, alpha: max(0, min(fadeIn, fadeOut))).composited(over: framed)
+            captionRect = positioned.extent
+        }
+
+        // --- Keystrokes ---------------------------------------------------
+        let keyStyle = project.keys
+        if keyStyle.enabled, let shown = snap.keys.label(at: s) {
+            let fontSize = outputSize.height * 0.032 * keyStyle.scale
+            var bubble = overlays.keys(shown.label, fontSize: fontSize)
+            let maxWidth = outputSize.width * 0.9
+            if bubble.extent.width > maxWidth {
+                let k = maxWidth / bubble.extent.width
+                bubble = bubble.transformed(by: CGAffineTransform(scaleX: k, y: k))
+            }
+            let size = bubble.extent.size
+            let margin = outputSize.height * 0.06
+            let gap = outputSize.height * 0.015
+            var y = keyStyle.position == .bottom ? margin : outputSize.height - margin - size.height
+            // Stack next to a caption on the same edge instead of covering it.
+            if let r = captionRect, project.captionStyle.position == keyStyle.position {
+                y = keyStyle.position == .bottom ? r.maxY + gap : r.minY - gap - size.height
+            }
+            let x = (outputSize.width - size.width) / 2
+            let positioned = bubble.transformed(by: CGAffineTransform(
+                translationX: (x - bubble.extent.minX).rounded(), y: (y - bubble.extent.minY).rounded()))
+            framed = Self.fade(positioned, alpha: shown.alpha).composited(over: framed)
         }
 
         return framed.composited(over: CIImage(color: CIColor.black).cropped(to: outRect)).cropped(to: outRect)
@@ -157,6 +195,35 @@ final class FrameRenderer: @unchecked Sendable {
         cy = min(max(cy, vh / 2), H - vh / 2)
         let target = CGRect(x: sourceExtent.minX + cx - vw / 2, y: sourceExtent.minY + cy - vh / 2, width: vw, height: vh)
         return lerp(sourceExtent, target, bestP)
+    }
+
+    /// Where the scroll badge sits: beside the pointer (left of it near the right
+    /// edge), bobbing gently in the scroll direction. Source pixels, y up.
+    static func scrollBadgeCenter(tip: CGPoint, style: CursorStyle, direction: CursorPath.ScrollDirection,
+                                  time: Double, pixelsPerPoint: Double, bounds: CGRect) -> CGPoint {
+        let k = style.size
+        let vertical = direction == .up || direction == .down
+        let halfWidth = (vertical ? OverlayCache.scrollBadgeShort : OverlayCache.scrollBadgeLong) / 2 * k
+        let shapeRight: Double, shapeMidY: Double
+        switch style.shape {
+        case .arrow: shapeRight = 12.4 * k; shapeMidY = 10 * k
+        case .dot: shapeRight = 8 * k; shapeMidY = 0
+        case .ring: shapeRight = 11.5 * k; shapeMidY = 0
+        }
+        // Points relative to the tip, y down.
+        var dx = shapeRight + 5 * k + halfWidth
+        if tip.x + (dx + halfWidth) * pixelsPerPoint > bounds.maxX {
+            dx = -((style.shape == .arrow ? 0 : shapeRight) + 5 * k + halfWidth)
+        }
+        let bob = sin(time * 2 * .pi * 2.2) * 1.2 * k
+        var dy = shapeMidY
+        switch direction {
+        case .up: dy -= bob
+        case .down: dy += bob
+        case .left: dx -= bob
+        case .right: dx += bob
+        }
+        return CGPoint(x: tip.x + dx * pixelsPerPoint, y: tip.y - dy * pixelsPerPoint)
     }
 
     static func ease(_ x: Double) -> Double {

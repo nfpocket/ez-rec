@@ -5,17 +5,29 @@ import SwiftUI
 struct EditorView: View {
     @ObservedObject var model: EditorModel
     @State private var showExport = false
+    /// Remembered across windows and launches; drag the divider to change it.
+    @AppStorage("inspectorWidth") private var inspectorWidth: Double = 330
+
+    static let inspectorWidthRange: ClosedRange<Double> = 290...560
+    /// What the preview and transport bar keep at least.
+    static let minPreviewWidth: Double = 620
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    PreviewArea(model: model)
-                    TransportBar(model: model, clock: model.clock, showExport: $showExport)
+            GeometryReader { geo in
+                let maxWidth = max(Self.inspectorWidthRange.lowerBound,
+                                   min(Self.inspectorWidthRange.upperBound, geo.size.width - Self.minPreviewWidth))
+                let width = min(max(inspectorWidth, Self.inspectorWidthRange.lowerBound), maxWidth)
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        PreviewArea(model: model)
+                        TransportBar(model: model, clock: model.clock, showExport: $showExport)
+                    }
+                    InspectorResizeHandle(width: $inspectorWidth, shown: width,
+                                          range: Self.inspectorWidthRange.lowerBound...maxWidth)
+                    InspectorView(model: model)
+                        .frame(width: width)
                 }
-                Divider()
-                InspectorView(model: model)
-                    .frame(width: 310)
             }
             Divider()
             TimelinePanel(model: model)
@@ -24,6 +36,35 @@ struct EditorView: View {
         .sheet(isPresented: $showExport) {
             ExportSheet(model: model)
         }
+    }
+}
+
+/// The divider between preview and inspector; drag it to resize the inspector.
+private struct InspectorResizeHandle: View {
+    @Binding var width: Double
+    /// The width currently on screen (`width` clamped to what fits).
+    let shown: Double
+    let range: ClosedRange<Double>
+    @State private var dragStart: Double?
+
+    var body: some View {
+        Divider()
+            .overlay {
+                Color.clear
+                    .frame(width: 9)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                    }
+                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .onChanged { value in
+                            let start = dragStart ?? shown
+                            dragStart = start
+                            width = min(max(start - value.translation.width, range.lowerBound), range.upperBound)
+                        }
+                        .onEnded { _ in dragStart = nil })
+            }
+            .zIndex(1)
     }
 }
 
@@ -95,21 +136,21 @@ private struct TransportBar: View {
             Text("\(formatTime(model.map.outputTime(source: clock.sourceTime), precise: true)) / \(formatTime(model.map.outputDuration, precise: true))")
                 .font(.system(.callout, design: .monospaced))
                 .foregroundStyle(.secondary)
+                .fixedSize()
 
             if !model.project.cuts.isEmpty {
                 Text("(\(formatTime(model.project.duration - model.map.outputDuration)) cut)")
                     .font(.caption).foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
 
             Spacer()
 
-            Button { model.cutSelection() } label: { Label("Cut", systemImage: "scissors") }
-                .disabled(!model.canCut)
-                .help("Remove the selected range (⌫)")
-            Button { model.addZoom() } label: { Label("Zoom", systemImage: "plus.magnifyingglass") }
-                .help("Zoom into the selected range (Z)")
-            Button { model.addCaption() } label: { Label("Caption", systemImage: "captions.bubble") }
-                .help("Add a caption for the selected range (C)")
+            // Labels while there's room, icons only when the window or the preview gets narrow.
+            ViewThatFits(in: .horizontal) {
+                editButtons.labelStyle(.titleAndIcon)
+                editButtons.labelStyle(.iconOnly)
+            }
 
             Divider().frame(height: 18)
 
@@ -126,6 +167,26 @@ private struct TransportBar: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var editButtons: some View {
+        HStack(spacing: 10) {
+            Button { model.cutSelection() } label: { Label("Cut", systemImage: "scissors") }
+                .disabled(!model.canCut)
+                .help("Remove the selected range (⌫)")
+            Button { model.addZoom() } label: { Label("Zoom", systemImage: "plus.magnifyingglass") }
+                .help("Zoom into the selected range (Z)")
+            Button { model.addCaption() } label: { Label("Caption", systemImage: "captions.bubble") }
+                .help("Add a caption for the selected range (C)")
+            if !model.keyGroups.isEmpty {
+                Button { model.toggleKeysForSelection() } label: {
+                    Label(model.selectionKeysHidden ? "Show Keys" : "Hide Keys",
+                          systemImage: model.selectionKeysHidden ? "eye" : "eye.slash")
+                }
+                .help("Hide the keystrokes in the selected range from the video, e.g. a password (K)")
+            }
+        }
+        .fixedSize()
     }
 }
 

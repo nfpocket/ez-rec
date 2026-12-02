@@ -97,8 +97,11 @@ enum SelfTest {
             project.captions = captions
             let clickT = cursor.clicks[1].t
             project.zooms = [ZoomSegment(start: max(0, clickT - 1.6), end: min(recDuration, clickT + 1.8), scale: 2.2)]
+            project.hiddenKeys = [TimeRange(start: 8.95, end: 9.5)]      // the typed "password"
             try ProjectStore.save(project, folder: folder)
             let map = EditMap(duration: recDuration, cuts: project.cuts)
+            let keyTrack = KeystrokeTrack(keys: cursor.keys, hidden: project.hiddenKeys, mode: project.keys.mode)
+            if !keyChecks(cursor: cursor, track: keyTrack, recDuration: recDuration) { return false }
             do {
                 // Faster follow speed → camera stays closer to the pointer.
                 let p = CursorPath(recording: cursor, smoothing: project.cursor.smoothing, duration: recDuration)
@@ -119,7 +122,8 @@ enum SelfTest {
 
             // 8. Export
             let path = CursorPath(recording: cursor, smoothing: project.cursor.smoothing, duration: recDuration)
-            let snapshot = RenderSnapshot(project: project, path: path, map: map, displayPointWidth: cursor.displayPointWidth)
+            let snapshot = RenderSnapshot(project: project, path: path, map: map, displayPointWidth: cursor.displayPointWidth,
+                                          keys: keyTrack)
             let out = directory.appendingPathComponent("export.mp4")
             let start = Date()
             try await Exporter.export(videoURL: recordingURL, snapshot: snapshot, resolution: .original, to: out) { _ in }
@@ -148,6 +152,10 @@ enum SelfTest {
                 ("zoom-in", map.outputTime(source: clickT - 1.2)),
                 ("zoom", map.outputTime(source: clickT + 0.1)),
                 ("caption", map.outputTime(source: (captions.first?.start ?? 1) + 0.5)),
+                ("scroll", map.outputTime(source: 2.75)),
+                ("keys-typing", map.outputTime(source: 7.62)),
+                ("keys-shortcut", map.outputTime(source: 8.7)),
+                ("keys-hidden", map.outputTime(source: 9.4)),
                 ("end", map.outputDuration - 0.05),
             ]
             for (name, t) in stills {
@@ -165,6 +173,59 @@ enum SelfTest {
             log("FAIL: \(error)")
             return false
         }
+    }
+
+    /// Scroll badge, keystroke grouping and hiding, and opening files from older versions.
+    private static func keyChecks(cursor: CursorRecording, track: KeystrokeTrack, recDuration: Double) -> Bool {
+        var ok = true
+        func check(_ pass: Bool, _ name: String, _ detail: @autoclosure () -> String = "") {
+            log((pass ? "PASS: " : "FAIL: ") + name + (pass ? "" : " — " + detail()))
+            ok = ok && pass
+        }
+        let path = CursorPath(recording: cursor, smoothing: 0.5, duration: recDuration)
+        let during = path.scroll(at: 2.75)
+        check(during?.direction == .down && (during?.strength ?? 0) > 0.9, "scroll badge points down while scrolling down",
+              "\(String(describing: during))")
+        check(path.scroll(at: 1.5) == nil && path.scroll(at: 4.0) == nil, "no scroll badge before or well after scrolling")
+
+        let typing = track.label(at: 7.62)?.label
+        check(typing == .text("Hell"), "typing shows the text typed so far", "\(String(describing: typing))")
+        let corrected = track.label(at: 8.0)?.label
+        check(corrected == .text("Hello"), "⌫ removes the last typed character", "\(String(describing: corrected))")
+        let shortcut = track.label(at: 8.7)?.label
+        check(shortcut == .combo(["⌘", "S"], count: 2), "repeated shortcut is counted", "\(String(describing: shortcut))")
+        let leaked = stride(from: 8.9, through: 11, by: 0.05).contains { t in
+            if case .text(let s)? = track.label(at: t)?.label { return s.contains("hunter") }
+            return false
+        }
+        check(!leaked, "hidden keystrokes never show")
+        let unfiltered = KeystrokeTrack(keys: cursor.keys)
+        check(unfiltered.groups.contains { $0.label == .text("hunter2") }, "without hiding, the same keys do show")
+        let shortcutsOnly = KeystrokeTrack(keys: cursor.keys, mode: .shortcuts)
+        check(shortcutsOnly.groups.allSatisfy { if case .combo = $0.label { return true } else { return false } }
+              && shortcutsOnly.groups.count == 1, "shortcuts-only leaves out typing and plain keys",
+              shortcutsOnly.groups.map(\.label.plain).joined(separator: ", "))
+
+        // Projects and cursor files written before these settings existed still open.
+        do {
+            var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+                Project(title: "Old", createdAt: Date(), duration: 3, videoWidth: 10, videoHeight: 10))) as! [String: Any]
+            json["keys"] = nil
+            json["hiddenKeys"] = nil
+            var style = json["cursor"] as! [String: Any]
+            style["scrollEffect"] = nil
+            json["cursor"] = style
+            let old = try JSONDecoder().decode(Project.self, from: JSONSerialization.data(withJSONObject: json))
+            check(old.keys == KeystrokeStyle() && old.cursor.scrollEffect && old.hiddenKeys.isEmpty, "older project files still open")
+            var cursorJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(cursor)) as! [String: Any]
+            cursorJSON["scrolls"] = nil
+            cursorJSON["keys"] = nil
+            let oldCursor = try JSONDecoder().decode(CursorRecording.self, from: JSONSerialization.data(withJSONObject: cursorJSON))
+            check(oldCursor.keys.isEmpty && oldCursor.clicks.count == cursor.clicks.count, "older cursor files still open")
+        } catch {
+            check(false, "older files still open", "\(error)")
+        }
+        return ok
     }
 
     // MARK: UI snapshot (renders windows off-screen to PNG for a layout check)
@@ -193,12 +254,25 @@ enum SelfTest {
             log(fresh.cursor == model.project.cursor ? "PASS: new recordings start with the last-used cursor style"
                                                      : "FAIL: cursor style not carried over to new recordings")
             model.project.cursor = CursorStyle()
+            if let g = model.keyGroups.first(where: { model.visibility(of: $0) == .shown }) {
+                let before = model.project.hiddenKeys
+                model.toggleKeys(g)
+                let hidden = model.visibility(of: g) == .hidden
+                model.toggleKeys(g)
+                log(hidden && model.visibility(of: g) == .shown && model.project.hiddenKeys == before
+                    ? "PASS: an entry's keystrokes can be hidden and shown again" : "FAIL: hiding/showing an entry")
+            }
             let frame = await model.sourceFrame(at: 2)
             log("source frame for focus picker: \(frame.map { "\($0.width)x\($0.height)" } ?? "nil"), language: \(model.project.captionLanguage)")
 
             var shots: [(String, () -> Void)] = [
                 ("editor-cursor", { model.tab = .cursor; model.selection = .range(TimeRange(start: 7.0, end: 7.8)) }),
                 ("editor-pauses", { model.tab = .cleanup; model.selection = .none }),
+                ("editor-keys", {
+                    model.tab = .keys
+                    model.select(.keyGroup(min(1, max(0, model.keyGroups.count - 1))))
+                    model.seek(source: 8.7)
+                }),
                 ("editor-captions", {
                     model.tab = .captions
                     let caption = model.project.captions.count > 1 ? model.project.captions[1] : model.project.captions.first
@@ -222,6 +296,16 @@ enum SelfTest {
                 try snapshot(EditorView(model: model), size: CGSize(width: 1280, height: 820),
                              to: outDir.appendingPathComponent("\(name).png"))
             }
+            // Smallest window with a wide inspector: tabs and transport buttons must still fit.
+            let savedWidth = UserDefaults.standard.object(forKey: "inspectorWidth")
+            UserDefaults.standard.set(520.0, forKey: "inspectorWidth")
+            model.tab = .keys
+            try snapshot(EditorView(model: model), size: CGSize(width: 1000, height: 680),
+                         to: outDir.appendingPathComponent("editor-narrow.png"))
+            UserDefaults.standard.set(290.0, forKey: "inspectorWidth")
+            try snapshot(EditorView(model: model), size: CGSize(width: 1000, height: 680),
+                         to: outDir.appendingPathComponent("editor-narrow-inspector.png"))
+            UserDefaults.standard.set(savedWidth, forKey: "inspectorWidth")
             let pending = EditorWindowController()
             let wasEmpty = pending.model == nil && pending.window?.title == "Saving recording…"
             try pending.load(folder: folder)
@@ -540,7 +624,19 @@ enum SelfTest {
         }
         let clicks = [CursorRecording.Click(t: 1.9, x: 0.09, y: 0.24),
                       CursorRecording.Click(t: 3.5, x: 0.75, y: 0.25)]
-        return CursorRecording(displayPointWidth: 720, displayPointHeight: 450, samples: samples, clicks: clicks)
+        // Scrolling down between the clicks.
+        let scrolls = stride(from: 2.4, through: 3.0, by: 1.0 / 60).map { CursorRecording.Scroll(t: $0, dx: 0, dy: -4) }
+        // "Hellp⌫o", ⌘S twice, then a "password" that gets hidden.
+        func key(_ t: Double, _ c: String, code: Int = 0, mods: KeyMods = []) -> CursorRecording.Key {
+            .init(t: t, code: code, mods: mods.rawValue, chars: c, base: c.lowercased())
+        }
+        var keys = [key(7.2, "H", mods: .shift), key(7.32, "e"), key(7.44, "l"), key(7.56, "l"), key(7.68, "p"),
+                    key(7.8, "\u{7F}", code: 51), key(7.92, "o"),
+                    key(8.3, "s", code: 1, mods: .command), key(8.6, "s", code: 1, mods: .command)]
+        for (i, c) in "hunter2".enumerated() { keys.append(key(9.0 + Double(i) * 0.06, String(c))) }
+        keys.append(key(9.5, "\r", code: 36))
+        return CursorRecording(displayPointWidth: 720, displayPointHeight: 450, samples: samples, clicks: clicks,
+                               scrolls: scrolls, keys: keys)
     }
 
     private static func writePNG(_ image: CGImage, to url: URL) throws {

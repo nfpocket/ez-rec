@@ -332,6 +332,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
             case "z": model.addZoom(); return nil
             case "c": model.addCaption(); return nil
             case "x": model.cutSelection(); return nil
+            case "k": model.toggleKeysForSelection(); return nil
             default: return event
             }
         }

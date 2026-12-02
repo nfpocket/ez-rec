@@ -36,6 +36,16 @@ struct RecorderView: View {
                 Form {
                     Toggle("Record microphone", isOn: $recorder.micEnabled)
                     Toggle("3‑second countdown", isOn: $recorder.countdownEnabled)
+                    HStack {
+                        Toggle("Record keystrokes", isOn: Binding(get: { recorder.keysEnabled },
+                                                                  set: { recorder.keysEnabled = $0 }))
+                            .help("You choose what to show in the editor.")
+                        if recorder.keysNeedPermission {
+                            Button("Allow…") { recorder.askForKeyPermission() }
+                                .controlSize(.small)
+                                .help("Needs the Input Monitoring permission")
+                        }
+                    }
                     Toggle("Open EZRec at login", isOn: $openAtLogin)
                         .onChange(of: openAtLogin) { _, enabled in
                             if enabled != LoginItem.isEnabled { LoginItem.set(enabled) }

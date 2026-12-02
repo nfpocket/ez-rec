@@ -1,12 +1,17 @@
 import CoreGraphics
 import Foundation
 
-/// Raw mouse data captured while recording. Positions are normalised to the
-/// recorded display (0...1, top-left origin); times are seconds relative to the
-/// first video frame.
+/// Raw mouse and keyboard data captured while recording. Positions are
+/// normalised to the recorded display (0...1, top-left origin); times are
+/// seconds relative to the first video frame.
 struct CursorRecording: Codable {
     struct Sample: Codable { var t: Double; var x: Double; var y: Double }
     struct Click: Codable { var t: Double; var x: Double; var y: Double; var right: Bool = false }
+    /// One scroll-wheel / trackpad step. Positive `dy` scrolls up, positive `dx` left (AppKit's convention).
+    struct Scroll: Codable { var t: Double; var dx: Double; var dy: Double }
+    /// One key press. `mods` is a `KeyMods` bit mask, `chars` the typed text and
+    /// `base` the key without modifiers (except ⇧), as AppKit reports them.
+    struct Key: Codable { var t: Double; var code: Int; var mods: Int; var chars: String; var base: String }
 
     /// Size of the recorded display in points (used to keep the cursor at a
     /// sensible physical size regardless of video resolution).
@@ -14,6 +19,20 @@ struct CursorRecording: Codable {
     var displayPointHeight: Double
     var samples: [Sample]
     var clicks: [Click]
+    var scrolls: [Scroll] = []
+    var keys: [Key] = []
+}
+
+extension CursorRecording {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(displayPointWidth: try c.decode(Double.self, forKey: .displayPointWidth),
+                  displayPointHeight: try c.decode(Double.self, forKey: .displayPointHeight),
+                  samples: c.value(.samples, or: []),
+                  clicks: c.value(.clicks, or: []))
+        scrolls = c.value(.scrolls, or: [])
+        keys = c.value(.keys, or: [])
+    }
 }
 
 /// Smoothed, pre-computed cursor and camera paths. Immutable and thread safe,
@@ -29,11 +48,13 @@ final class CursorPath: @unchecked Sendable {
     private let cameraLock = NSLock()
     static let followLevels = 20
     let clicks: [CursorRecording.Click]
+    let scrolls: [CursorRecording.Scroll]
     let isEmpty: Bool
 
     init(recording: CursorRecording?, smoothing: Double, duration: Double) {
         let samples = (recording?.samples ?? []).sorted { $0.t < $1.t }
         clicks = (recording?.clicks ?? []).sorted { $0.t < $1.t }
+        scrolls = (recording?.scrolls ?? []).sorted { $0.t < $1.t }
         isEmpty = samples.isEmpty
 
         let t0 = min(0, samples.first?.t ?? 0)
@@ -140,6 +161,40 @@ final class CursorPath: @unchecked Sendable {
             bump = max(bump, Self.smoothstep(v))
         }
         return 1 - 0.16 * bump
+    }
+
+    enum ScrollDirection: Hashable { case up, down, left, right }
+
+    /// The scroll badge at time t: which way is being scrolled and how visible
+    /// the badge is (0...1, fading in on the first step and out after the last).
+    func scroll(at t: Double) -> (direction: ScrollDirection, strength: Double)? {
+        // Last scroll step at or before t.
+        var lo = 0, hi = scrolls.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if scrolls[mid].t <= t { lo = mid + 1 } else { hi = mid }
+        }
+        let i = lo - 1
+        guard i >= 0 else { return nil }
+        let age = t - scrolls[i].t
+        let fadeOut = 1 - Self.smoothstep((age - 0.2) / 0.35)
+        guard fadeOut > 0.001 else { return nil }
+
+        // Direction from the last fraction of a second; fade in where a burst starts.
+        var dx = 0.0, dy = 0.0
+        var j = i
+        while j >= 0 && scrolls[j].t > t - 0.35 {
+            dx += scrolls[j].dx; dy += scrolls[j].dy
+            j -= 1
+        }
+        if dx == 0 && dy == 0 { dx = scrolls[i].dx; dy = scrolls[i].dy }
+        var first = i
+        while first > 0 && scrolls[first].t - scrolls[first - 1].t < 0.4 && scrolls[first - 1].t > t - 0.3 { first -= 1 }
+        let burstStarts = first == 0 || scrolls[first].t - scrolls[first - 1].t >= 0.4
+        let fadeIn = burstStarts ? Self.smoothstep((t - scrolls[first].t) / 0.1) : 1
+
+        let direction: ScrollDirection = abs(dy) >= abs(dx) ? (dy > 0 ? .up : .down) : (dx > 0 ? .left : .right)
+        return (direction, min(fadeIn, fadeOut))
     }
 
     // MARK: Helpers
