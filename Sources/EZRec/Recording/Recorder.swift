@@ -40,6 +40,11 @@ final class Recorder: ObservableObject {
     @Published var countdownEnabled: Bool = UserDefaults.standard.object(forKey: "countdownEnabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(countdownEnabled, forKey: "countdownEnabled") }
     }
+    /// Capture key presses so the editor can show them (needs Input Monitoring).
+    var keysEnabled: Bool {
+        get { KeyCapture.isEnabled }
+        set { objectWillChange.send(); KeyCapture.isEnabled = newValue }
+    }
     @Published var mode: CaptureMode = CaptureMode(rawValue: UserDefaults.standard.string(forKey: "captureMode") ?? "") ?? .screen {
         didSet { UserDefaults.standard.set(mode.rawValue, forKey: "captureMode") }
     }
@@ -119,6 +124,26 @@ final class Recorder: ObservableObject {
         Task { await refreshDisplays() }
     }
 
+    /// Keystrokes are recorded only when switched on and allowed.
+    var recordsKeys: Bool { KeyCapture.isActive }
+    /// Switched on, but macOS doesn't allow it (yet).
+    var keysNeedPermission: Bool { KeyCapture.isEnabled && !KeyCapture.isAllowed }
+
+    /// The toolbar's Keys button: on ⇄ off, or asks for the permission while it's missing.
+    func toggleKeys() {
+        if recordsKeys { keysEnabled = false; return }
+        keysEnabled = true
+        if !KeyCapture.isAllowed { askForKeyPermission() }
+    }
+
+    func askForKeyPermission() {
+        objectWillChange.send()
+        KeyCapture.requestAccess()
+        errorMessage = "To show your keystrokes in videos, allow EZRec under System Settings › Privacy & Security › Input Monitoring, then quit and reopen EZRec. (Don't want that? Turn off Record keystrokes.)"
+        // The picker covers the whole screen and would hide the permission prompt.
+        if phase == .selecting { RegionPicker.active?.finish(nil) }
+    }
+
     // MARK: Start
 
     /// Opens the Whole Screen / Window / Area toolbar, then records what was picked.
@@ -129,6 +154,13 @@ final class Recorder: ObservableObject {
             hasScreenPermission = false
             errorMessage = "EZRec needs the Screen Recording permission. Enable it in System Settings › Privacy & Security › Screen & System Audio Recording, then restart EZRec."
             requestScreenPermission()
+            return
+        }
+        if keysNeedPermission && !KeyCapture.wasAsked {
+            // Ask once, before anything covers the screen (and before it's too
+            // late for this recording: the permission needs a relaunch).
+            askForKeyPermission()
+            onIdle?()
             return
         }
         Task {
@@ -191,16 +223,23 @@ final class Recorder: ObservableObject {
     }
 
     private func beginCapture(target: CaptureTarget) async throws {
-        // onScreenWindowsOnly: false so EZRec itself is listed (and can be excluded)
-        // even though none of its windows are visible at this moment.
+        // Put the stop button (and the frame) on screen *before* asking
+        // ScreenCaptureKit what there is, so the filter can name them and leave
+        // them out. Opened afterwards, the stop button ended up in recordings.
+        showHUD(displayID: target.displayID)
+        if target.kind != .display {
+            showRegionFrame(target.geometry(displayBounds: CGDisplayBounds(target.displayID), scale: 1).region)
+        }
+        let ownWindows = Set([hud, regionFrame].compactMap { $0 }.map { CGWindowID($0.windowNumber) })
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let (folder, title) = ProjectStore.newProjectFolder()
         let setup = try Self.makeStream(content: content, target: target, microphone: micEnabled,
-                                        videoURL: folder.appendingPathComponent(ProjectStore.videoFile))
+                                        videoURL: folder.appendingPathComponent(ProjectStore.videoFile),
+                                        excluding: ownWindows)
         setup.writer.onStreamError = { [weak self] error in
             self?.handleStreamFailure(error)
         }
-        let tracker = CursorTracker(region: setup.region)
+        let tracker = CursorTracker(region: setup.region, recordKeys: recordsKeys)
 
         self.folder = folder
         self.title = title
@@ -213,8 +252,6 @@ final class Recorder: ObservableObject {
         tracker.start()
         phase = .recording
         startDate = Date()
-        showHUD(displayID: target.displayID)
-        if target.kind != .display { showRegionFrame(setup.region) }
     }
 
     struct StreamSetup {
@@ -226,8 +263,9 @@ final class Recorder: ObservableObject {
     }
 
     /// Configures a ScreenCaptureKit stream for `target` that writes into `videoURL`.
+    /// EZRec's own windows (and `ownWindows`) are left out of the picture.
     static func makeStream(content: SCShareableContent, target: CaptureTarget, microphone: Bool,
-                           videoURL: URL) throws -> StreamSetup {
+                           videoURL: URL, excluding ownWindows: Set<CGWindowID> = []) throws -> StreamSetup {
         guard let display = content.displays.first(where: { $0.displayID == target.displayID }) ?? content.displays.first else {
             throw EZRecError.message("No display found.")
         }
@@ -239,9 +277,13 @@ final class Recorder: ObservableObject {
             }
             filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
         } else {
-            // Leave EZRec's own windows (stop button, countdown) out of the recording.
-            let me = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-            filter = SCContentFilter(display: display, excludingApplications: me, exceptingWindows: [])
+            // Leave EZRec's own windows (stop button, frame) out of the recording. They
+            // are excluded window by window: excluding the app didn't hide them reliably.
+            let pid = ProcessInfo.processInfo.processIdentifier
+            let mine = content.windows.filter {
+                $0.owningApplication?.processID == pid || ownWindows.contains($0.windowID)
+            }
+            filter = SCContentFilter(display: display, excludingWindows: mine)
         }
         let geometry = target.geometry(displayBounds: display.frame, scale: Double(filter.pointPixelScale))
 
@@ -330,6 +372,8 @@ final class Recorder: ObservableObject {
     }
 
     private func cleanup() {
+        closeHUD()
+        closeRegionFrame()
         stream = nil
         writer = nil
         tracker = nil
@@ -352,6 +396,7 @@ final class Recorder: ObservableObject {
             window.level = .screenSaver
             window.ignoresMouseEvents = true
             window.hasShadow = false
+            window.sharingType = .none
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             window.contentView = NSHostingView(rootView: CountdownView(recorder: self))
             countdownWindow = window
@@ -365,6 +410,7 @@ final class Recorder: ObservableObject {
     }
 
     private func showHUD(displayID: CGDirectDisplayID) {
+        closeHUD()
         let screen = NSScreen.screen(for: displayID) ?? NSScreen.main
         let size = CGSize(width: 248, height: 52)
         let visible = screen?.visibleFrame ?? .zero
@@ -377,6 +423,7 @@ final class Recorder: ObservableObject {
         panel.hasShadow = true
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
+        panel.sharingType = .none                  // also keep it out of other apps' captures
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.contentView = FirstMouseHostingView(rootView: RecordingHUDView(recorder: self))
         panel.orderFrontRegardless()
@@ -390,6 +437,7 @@ final class Recorder: ObservableObject {
 
     /// A thin red frame around the recorded area/window (not captured itself).
     private func showRegionFrame(_ regionCG: CGRect) {
+        closeRegionFrame()
         let inset: CGFloat = -4
         let frame = ScreenSpace.cocoaRect(fromCG: regionCG).insetBy(dx: inset, dy: inset)
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -399,6 +447,7 @@ final class Recorder: ObservableObject {
         window.ignoresMouseEvents = true
         window.hasShadow = false
         window.isReleasedWhenClosed = false
+        window.sharingType = .none
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         window.contentView = NSHostingView(rootView:
             RoundedRectangle(cornerRadius: 4)

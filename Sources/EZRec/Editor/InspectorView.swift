@@ -6,12 +6,9 @@ struct InspectorView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $model.tab) {
-                ForEach(InspectorTab.allCases) { Text($0.label).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(12)
+            InspectorTabBar(selection: $model.tab)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
 
             Divider()
 
@@ -22,6 +19,7 @@ struct InspectorView: View {
                         case .cursor: CursorInspector(model: model)
                         case .zoom: ZoomInspector(model: model)
                         case .captions: CaptionInspector(model: model, proxy: proxy)
+                        case .keys: KeysInspector(model: model, proxy: proxy)
                         case .cleanup: CleanupInspector(model: model)
                         }
                     }
@@ -31,6 +29,39 @@ struct InspectorView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+/// Icon-over-label tabs that share the width evenly, so all of them fit even
+/// when the inspector is at its narrowest.
+private struct InspectorTabBar: View {
+    @Binding var selection: InspectorTab
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(InspectorTab.allCases) { tab in
+                let selected = selection == tab
+                Button { selection = tab } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: tab.symbol)
+                            .font(.system(size: 14))
+                            .frame(height: 17)
+                        Text(tab.label)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .background(RoundedRectangle(cornerRadius: 7)
+                        .fill(selected ? Color.accentColor.opacity(0.18) : Color.clear))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(tab.label)
+            }
+        }
     }
 }
 
@@ -121,6 +152,8 @@ private struct CursorInspector: View {
 
                 Toggle("Highlight halo", isOn: style.highlight)
                 Toggle("Click ripples", isOn: style.clickEffect)
+                Toggle("Scroll indicator", isOn: style.scrollEffect)
+                    .help("A small badge next to the pointer shows which way you scroll")
             }
             .disabled(!model.project.cursor.visible)
 
@@ -383,6 +416,160 @@ private struct CaptionRow: View {
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 7).fill(selected ? Color.purple.opacity(0.22) : Color.primary.opacity(0.05)))
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(selected ? Color.purple.opacity(0.8) : .clear))
+    }
+}
+
+// MARK: - Keystrokes
+
+private struct KeysInspector: View {
+    @ObservedObject var model: EditorModel
+    let proxy: ScrollViewProxy
+
+    var body: some View {
+        let style = $model.project.keys
+        VStack(alignment: .leading, spacing: 14) {
+            Toggle("Show keystrokes in video", isOn: style.enabled)
+                .toggleStyle(.switch)
+
+            Group {
+                Picker("", selection: style.mode) {
+                    ForEach(KeyDisplayMode.allCases) { Text($0.label).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Picker("Position", selection: style.position) {
+                    Text("Bottom").tag(CaptionPosition.bottom)
+                    Text("Top").tag(CaptionPosition.top)
+                }
+                .pickerStyle(.segmented)
+                LabeledSlider(title: "Size", value: style.scale, range: 0.6...1.8) {
+                    String(format: "%.0f%%", $0 * 100)
+                }
+            }
+            .disabled(!model.project.keys.enabled)
+
+            if model.keyGroups.isEmpty {
+                KeyCaptureStatus()
+            } else {
+                Divider()
+
+                Button {
+                    model.toggleKeysForSelection()
+                } label: {
+                    Label(hideButtonTitle, systemImage: model.selectionKeysHidden ? "eye" : "eye.slash")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(!canToggle)
+                Hint(text: "Typed a password? Drag across that part of the waveform and press K, or click the eye next to an entry. Hidden keystrokes can be shown again any time.")
+
+                HStack {
+                    SectionTitle(text: "\(model.keyGroups.count) entries")
+                    Spacer()
+                    if !model.project.hiddenKeys.isEmpty {
+                        Button("Show all") { model.showAllKeys() }
+                            .controlSize(.small)
+                    }
+                }
+
+                LazyVStack(spacing: 4) {
+                    ForEach(model.keyGroups) { group in
+                        KeyGroupRow(model: model, group: group)
+                            .id(group.id)
+                    }
+                }
+
+                Hint(text: "Password fields that turn on macOS Secure Input never pass their keystrokes to EZRec, so those aren't recorded at all.")
+            }
+        }
+        .onChange(of: model.selection) { _, selection in
+            if case .keyGroup(let id) = selection {
+                withAnimation { proxy.scrollTo(id, anchor: .center) }
+            }
+        }
+    }
+
+    private var hideButtonTitle: String {
+        switch model.selection {
+        case .keyGroup: return model.selectionKeysHidden ? "Show selected keystrokes" : "Hide selected keystrokes"
+        default: return "Hide keystrokes in selection"
+        }
+    }
+
+    private var canToggle: Bool {
+        switch model.selection {
+        case .keyGroup: return true
+        case .range(let r): return model.keyGroups.contains { g in g.keyTimes.contains { r.contains($0) } }
+        default: return false
+        }
+    }
+}
+
+/// Why a recording has no keystrokes, and the one thing to do about it.
+private struct KeyCaptureStatus: View {
+    @AppStorage(KeyCapture.defaultsKey) private var enabled = true
+    @State private var allowed = KeyCapture.isAllowed
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !enabled {
+                Hint(text: "No keystrokes in this video: recording them is switched off.")
+                Button("Record keystrokes from now on") {
+                    enabled = true
+                    if !allowed { KeyCapture.requestAccess() }
+                }
+            } else if !allowed {
+                Hint(text: "No keystrokes in this video: EZRec isn't allowed to read them yet. Allow EZRec under System Settings › Privacy & Security › Input Monitoring, then quit and reopen EZRec.")
+                Button("Allow Keystroke Recording…") { KeyCapture.requestAccess() }
+            } else {
+                Hint(text: "No keystrokes in this video. New recordings capture them — if you only just allowed Input Monitoring, quit and reopen EZRec first.")
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            allowed = KeyCapture.isAllowed
+        }
+    }
+}
+
+private struct KeyGroupRow: View {
+    @ObservedObject var model: EditorModel
+    let group: KeyGroup
+
+    var body: some View {
+        let visibility = model.visibility(of: group)
+        let selected = model.selection == .keyGroup(group.id)
+        HStack(spacing: 8) {
+            Button {
+                model.select(.keyGroup(group.id))
+                model.seek(source: group.start)
+            } label: {
+                Text(formatTime(group.start, precise: true)).font(.caption.monospacedDigit())
+            }
+            .buttonStyle(.link)
+
+            Text(group.summary(hidden: visibility == .hidden))
+                .font(.callout)
+                .lineLimit(1)
+                .truncationMode(.head)
+                .strikethrough(visibility == .hidden)
+                .foregroundStyle(visibility == .hidden ? .secondary : .primary)
+            Spacer(minLength: 4)
+            Button {
+                model.toggleKeys(group)
+            } label: {
+                Image(systemName: visibility == .shown ? "eye" : "eye.slash")
+                    .foregroundStyle(visibility == .partlyHidden ? Color.orange : Color.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(visibility == .hidden ? "Show in the video" : visibility == .partlyHidden ? "Partly hidden — click to hide all" : "Hide from the video")
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 6).fill(selected ? Color.teal.opacity(0.25) : Color.primary.opacity(0.05)))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(selected ? Color.teal.opacity(0.8) : .clear))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            model.select(.keyGroup(group.id))
+            model.seek(source: group.start)
+        }
     }
 }
 

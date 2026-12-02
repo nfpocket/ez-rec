@@ -6,10 +6,13 @@ private enum Lane {
     static let main: CGFloat = 78
     static let gap: CGFloat = 6
     static let segment: CGFloat = 26
+    static let keys: CGFloat = 22
     static var mainTop: CGFloat { ruler }
     static var zoomTop: CGFloat { ruler + main + gap }
     static var captionTop: CGFloat { zoomTop + segment + 4 }
-    static var total: CGFloat { captionTop + segment + 6 }
+    static var keysTop: CGFloat { captionTop + segment + 4 }
+    /// The keystroke lane only shows when keys were recorded.
+    static func total(hasKeys: Bool) -> CGFloat { (hasKeys ? keysTop + keys : captionTop + segment) + 6 }
 }
 
 struct TimelinePanel: View {
@@ -22,8 +25,9 @@ struct TimelinePanel: View {
                 LegendDot(color: .yellow, label: "Pause (not cut yet)")
                 LegendDot(color: .blue, label: "Zoom")
                 LegendDot(color: .purple, label: "Caption")
+                if hasKeys { LegendDot(color: .teal, label: "Keys") }
                 Spacer()
-                Text("Drag on the waveform to select · ⌫ cut · Z zoom · C caption · Space play")
+                Text("Drag on the waveform to select · ⌫ cut · Z zoom · C caption" + (hasKeys ? " · K hide keys" : "") + " · Space play")
                     .font(.caption).foregroundStyle(.secondary)
                 Image(systemName: "minus.magnifyingglass").foregroundStyle(.secondary)
                 Slider(value: $model.timelineZoom, in: 1...12)
@@ -40,10 +44,12 @@ struct TimelinePanel: View {
                         .padding(.horizontal, 14)
                 }
             }
-            .frame(height: Lane.total + 8)
+            .frame(height: Lane.total(hasKeys: hasKeys) + 8)
         }
         .background(Color(nsColor: .underPageBackgroundColor))
     }
+
+    private var hasKeys: Bool { !model.keyGroups.isEmpty }
 }
 
 private struct LegendDot: View {
@@ -70,6 +76,7 @@ private struct TimelineCanvas: View {
         case resizeZoom(UUID, TimeRange, leftEdge: Bool)
         case moveCaption(UUID, TimeRange, grab: Double)
         case resizeCaption(UUID, TimeRange, leftEdge: Bool)
+        case tapKeys(Int?)
         case tapLane
     }
 
@@ -82,6 +89,8 @@ private struct TimelineCanvas: View {
     @State private var drag: DragState?
 
     private var duration: Double { max(0.01, model.project.duration) }
+    private var hasKeys: Bool { !model.keyGroups.isEmpty }
+    private var total: CGFloat { Lane.total(hasKeys: hasKeys) }
     private func x(_ t: Double) -> CGFloat { CGFloat(t / duration) * width }
     private func time(_ x: CGFloat) -> Double { min(max(0, Double(x / width) * duration), duration) }
 
@@ -116,10 +125,17 @@ private struct TimelineCanvas: View {
                     .offset(x: x(c.start), y: Lane.captionTop)
             }
 
-            PlayheadView(clock: model.clock, duration: duration, width: width, height: Lane.total)
+            if hasKeys {
+                lane(height: Lane.keys).offset(y: Lane.keysTop)
+                keysLane
+                    .frame(width: width, height: Lane.keys)
+                    .offset(y: Lane.keysTop)
+            }
+
+            PlayheadView(clock: model.clock, duration: duration, width: width, height: total)
                 .allowsHitTesting(false)
         }
-        .frame(width: width, height: Lane.total, alignment: .topLeading)
+        .frame(width: width, height: total, alignment: .topLeading)
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .local)
@@ -136,10 +152,74 @@ private struct TimelineCanvas: View {
         }
     }
 
-    private var laneBackground: some View {
+    private var laneBackground: some View { lane(height: Lane.segment) }
+
+    private func lane(height: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: 4)
             .fill(Color.primary.opacity(0.05))
-            .frame(width: width, height: Lane.segment)
+            .frame(width: width, height: height)
+    }
+
+    /// Where each keystroke entry sits in the keys lane: from its first key, at
+    /// least wide enough for a short label, but never over the next entry.
+    private func keyChips() -> [(group: KeyGroup, minX: CGFloat, maxX: CGFloat)] {
+        let groups = model.keyGroups
+        return groups.indices.map { i in
+            let g = groups[i]
+            let a = x(g.start)
+            let next = i + 1 < groups.count ? x(groups[i + 1].start) - 2 : width
+            let wanted = max(x(g.end) - a, CGFloat(min(g.label.plain.count, 14)) * 6.5 + 12)
+            return (g, a, max(a + 6, min(a + wanted, next)))
+        }
+    }
+
+    /// Keystroke entries (teal) and hidden ones (grey, hatched).
+    private var keysLane: some View {
+        let chips = keyChips()
+        let hidden = model.project.hiddenKeys
+        let states = chips.map { model.visibility(of: $0.group) }
+        let selectedID: Int? = { if case .keyGroup(let id) = model.selection { return id }; return nil }()
+        let duration = self.duration, width = self.width
+        return Canvas { ctx, size in
+            for r in hidden {
+                let rect = CGRect(x: CGFloat(r.start / duration) * width, y: 0,
+                                  width: max(1, CGFloat(r.duration / duration) * width), height: size.height)
+                ctx.fill(Path(roundedRect: rect, cornerRadius: 3), with: .color(.gray.opacity(0.25)))
+                ctx.drawLayer { layer in
+                    layer.clip(to: Path(rect))
+                    var hatch = Path()
+                    var xx = rect.minX - rect.height
+                    while xx < rect.maxX {
+                        hatch.move(to: CGPoint(x: xx, y: rect.maxY))
+                        hatch.addLine(to: CGPoint(x: xx + rect.height, y: rect.minY))
+                        xx += 6
+                    }
+                    layer.stroke(hatch, with: .color(.gray.opacity(0.5)), lineWidth: 1)
+                }
+            }
+            for (chip, state) in zip(chips, states) {
+                let rect = CGRect(x: chip.minX, y: 3, width: chip.maxX - chip.minX, height: size.height - 6)
+                let shape = Path(roundedRect: rect, cornerRadius: 4)
+                let isHidden = state == .hidden
+                ctx.fill(shape, with: .color(isHidden ? .gray.opacity(0.35) : .teal.opacity(0.6)))
+                if chip.group.id == selectedID {
+                    ctx.stroke(shape, with: .color(.white), lineWidth: 1.5)
+                }
+                guard rect.width > 16 else { continue }
+                let text = Text(chip.group.summary(hidden: isHidden))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.white.opacity(isHidden ? 0.6 : 1))
+                ctx.drawLayer { layer in
+                    layer.clip(to: shape)
+                    layer.draw(text, at: CGPoint(x: rect.minX + 4, y: rect.midY), anchor: .leading)
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func keyGroup(at p: CGPoint) -> Int? {
+        keyChips().first { p.x >= $0.minX - 2 && p.x <= $0.maxX + 2 }?.group.id
     }
 
     /// Cuts, pending pauses and the selection, drawn over the waveform.
@@ -222,6 +302,8 @@ private struct TimelineCanvas: View {
                 kind = .scrub
             } else if p.y < Lane.zoomTop - Lane.gap / 2 {
                 kind = .select(anchor: time(p.x))
+            } else if hasKeys && p.y >= Lane.keysTop - 2 {
+                kind = .tapKeys(keyGroup(at: p))
             } else if let h = hit(p) {
                 switch h {
                 case .zoom(let id, let r): kind = .moveZoom(id, r, grab: time(p.x))
@@ -259,7 +341,7 @@ private struct TimelineCanvas: View {
                 ? TimeRange(start: min(t, r.end - minLen), end: r.end)
                 : TimeRange(start: r.start, end: max(t, r.start + minLen))
             if case .resizeZoom = state.kind { model.setZoomRange(id, nr) } else { model.setCaptionRange(id, nr) }
-        case .tapLane:
+        case .tapLane, .tapKeys:
             break
         }
         drag = state
@@ -286,7 +368,10 @@ private struct TimelineCanvas: View {
             case .moveCaption(let id, _, _), .resizeCaption(let id, _, _):
                 model.select(.caption(id))
                 model.seek(source: model.project.captions.first { $0.id == id }?.start ?? t)
-            case .tapLane:
+            case .tapKeys(let id?):
+                model.select(.keyGroup(id))
+                model.seek(source: model.keyGroups[id].start)
+            case .tapLane, .tapKeys(nil):
                 model.selection = .none
                 model.seek(source: t)
             }

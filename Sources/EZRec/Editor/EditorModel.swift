@@ -15,20 +15,34 @@ enum EditorSelection: Equatable {
     case cut(TimeRange)
     case zoom(UUID)
     case caption(UUID)
+    /// An entry of `EditorModel.keyGroups`.
+    case keyGroup(Int)
 }
 
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case cursor, zoom, captions, cleanup
+    case cursor, zoom, captions, keys, cleanup
     var id: String { rawValue }
     var label: String {
         switch self {
         case .cursor: return "Cursor"
         case .zoom: return "Zoom"
         case .captions: return "Captions"
+        case .keys: return "Keys"
         case .cleanup: return "Pauses"
         }
     }
+    var symbol: String {
+        switch self {
+        case .cursor: return "cursorarrow"
+        case .zoom: return "plus.magnifyingglass"
+        case .captions: return "captions.bubble"
+        case .keys: return "keyboard"
+        case .cleanup: return "scissors"
+        }
+    }
 }
+
+enum KeyVisibility { case shown, partlyHidden, hidden }
 
 @MainActor
 final class EditorModel: ObservableObject {
@@ -61,9 +75,14 @@ final class EditorModel: ObservableObject {
     @Published private(set) var focusFrame: CGImage?
     private var focusFrameZoomID: UUID?
 
+    /// Every recorded key press grouped as the video shows it, hidden ones
+    /// included (for the timeline and the Keys tab).
+    let keyGroups: [KeyGroup]
+
     private(set) var map: EditMap
     private var playerMap: EditMap
     private var cursorPath: CursorPath
+    private var keyTrack: KeystrokeTrack
     private let previewState: RenderState
     private let previewRenderer: FrameRenderer
     private var timeObserver: Any?
@@ -86,8 +105,12 @@ final class EditorModel: ObservableObject {
         map = EditMap(duration: project.duration, cuts: project.cuts)
         playerMap = map
         cursorPath = CursorPath(recording: cursorRecording, smoothing: project.cursor.smoothing, duration: project.duration)
+        let keys = cursorRecording?.keys ?? []
+        keyGroups = KeystrokeTrack(keys: keys).groups
+        keyTrack = KeystrokeTrack(keys: keys, hidden: project.hiddenKeys, mode: project.keys.mode)
         previewState = RenderState(RenderSnapshot(project: project, path: cursorPath, map: map,
-                                                  displayPointWidth: cursorRecording?.displayPointWidth ?? Double(project.videoWidth) / 2))
+                                                  displayPointWidth: cursorRecording?.displayPointWidth ?? Double(project.videoWidth) / 2,
+                                                  keys: keyTrack))
         previewRenderer = FrameRenderer(state: previewState, highQuality: false)
 
         player.actionAtItemEnd = .pause
@@ -139,6 +162,9 @@ final class EditorModel: ObservableObject {
         if old.cursor.smoothing != project.cursor.smoothing {
             rebuildCursorPath()
         }
+        if old.hiddenKeys != project.hiddenKeys || old.keys.mode != project.keys.mode {
+            keyTrack = KeystrokeTrack(keys: cursorRecording?.keys ?? [], hidden: project.hiddenKeys, mode: project.keys.mode)
+        }
         if old.cuts != project.cuts || old.silence != project.silence {
             updatePendingSilences()
         }
@@ -156,11 +182,13 @@ final class EditorModel: ObservableObject {
         let path = cursorPath
         let map = playerMap
         let width = displayPointWidth
+        let keys = keyTrack
         previewState.update {
             $0.project = project
             $0.path = path
             $0.map = map
             $0.displayPointWidth = width
+            $0.keys = keys
         }
     }
 
@@ -338,6 +366,8 @@ final class EditorModel: ObservableObject {
         case .caption(let id):
             perform("Delete Caption") { $0.captions.removeAll { $0.id == id } }
             selection = .none
+        case .keyGroup(let id):
+            toggleKeys(keyGroups[id])
         case .none:
             NSSound.beep()
         }
@@ -406,8 +436,52 @@ final class EditorModel: ObservableObject {
         case .zoom(let id): tab = .zoom; ensureFocusFrame(for: id)
         case .caption: tab = .captions
         case .cut: tab = .cleanup
+        case .keyGroup: tab = .keys
         default: break
         }
+    }
+
+    // MARK: - Keystrokes
+
+    func visibility(of group: KeyGroup) -> KeyVisibility {
+        let hidden = group.keyTimes.filter { t in project.hiddenKeys.contains { $0.contains(t) } }.count
+        return hidden == 0 ? .shown : hidden == group.keyTimes.count ? .hidden : .partlyHidden
+    }
+
+    /// Hides a group's keystrokes, or shows them again if they are all hidden.
+    func toggleKeys(_ group: KeyGroup) {
+        if visibility(of: group) == .hidden {
+            perform("Show Keystrokes") { $0.hiddenKeys = TimeRange.subtracting(group.range, from: $0.hiddenKeys) }
+        } else {
+            hideKeys(in: group.range)
+        }
+    }
+
+    func hideKeys(in range: TimeRange) {
+        let duration = self.duration
+        perform("Hide Keystrokes") { $0.hiddenKeys = TimeRange.merged($0.hiddenKeys + [range], within: duration) }
+    }
+
+    func showAllKeys() {
+        perform("Show All Keystrokes") { $0.hiddenKeys = [] }
+    }
+
+    /// K: hides the keystrokes in the selected range, or toggles the selected entry.
+    func toggleKeysForSelection() {
+        switch selection {
+        case .range(let r) where keyGroups.contains(where: { g in g.keyTimes.contains { r.contains($0) } }):
+            hideKeys(in: r)
+        case .keyGroup(let id):
+            toggleKeys(keyGroups[id])
+        default:
+            NSSound.beep()
+        }
+    }
+
+    /// Whether the K button would show (rather than hide) keystrokes right now.
+    var selectionKeysHidden: Bool {
+        if case .keyGroup(let id) = selection { return visibility(of: keyGroups[id]) == .hidden }
+        return false
     }
 
     // MARK: - Audio analysis / pauses
@@ -510,7 +584,8 @@ final class EditorModel: ObservableObject {
         exportError = nil
         lastExportURL = nil
         player.pause()
-        let snapshot = RenderSnapshot(project: project, path: cursorPath, map: map, displayPointWidth: displayPointWidth)
+        let snapshot = RenderSnapshot(project: project, path: cursorPath, map: map, displayPointWidth: displayPointWidth,
+                                      keys: keyTrack)
         let videoURL = self.videoURL
         Task {
             do {

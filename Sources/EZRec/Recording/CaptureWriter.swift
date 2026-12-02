@@ -167,18 +167,24 @@ final class CaptureWriter: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     }
 }
 
-/// Samples the mouse position at 120 Hz and records clicks, timestamped with
-/// the same host clock ScreenCaptureKit uses for frames.
+/// Samples the mouse position at 120 Hz and records clicks, scrolling and
+/// (optionally) key presses, timestamped with the same host clock
+/// ScreenCaptureKit uses for frames.
 @MainActor
 final class CursorTracker {
     private var samples: [(t: Double, x: Double, y: Double)] = []
     private var clicks: [(t: Double, x: Double, y: Double, right: Bool)] = []
+    private var scrolls: [CursorRecording.Scroll] = []
+    private var keys: [CursorRecording.Key] = []
     private var timer: Timer?
-    private var monitor: Any?
+    private var monitors: [Any] = []
+    private var keyTap: KeyTap?
+    private let recordKeys: Bool
     private let bounds: CGRect   // recorded region in global coordinates, top-left origin, points
 
-    init(region: CGRect) {
+    init(region: CGRect, recordKeys: Bool = false) {
         bounds = region
+        self.recordKeys = recordKeys
         samples.reserveCapacity(120 * 600)
     }
 
@@ -191,20 +197,29 @@ final class CursorTracker {
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
-        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown], handler: { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self, let loc = CGEvent(source: nil)?.location else { return }
                 let p = self.normalize(loc)
                 self.clicks.append((Self.hostNow(), p.x, p.y, event.type == .rightMouseDown))
             }
+        }) { monitors.append(m) }
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.recordScroll(event) }
+        }) { monitors.append(m) }
+        if recordKeys {
+            let tap = KeyTap { [weak self] event in self?.recordKey(event) }
+            if tap.start() { keyTap = tap } else { NSLog("EZRec: could not listen to the keyboard (Input Monitoring permission?)") }
         }
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
+        for m in monitors { NSEvent.removeMonitor(m) }
+        monitors = []
+        keyTap?.stop()
+        keyTap = nil
     }
 
     private func normalize(_ p: CGPoint) -> CGPoint {
@@ -223,11 +238,115 @@ final class CursorTracker {
         samples.append((Self.hostNow(), p.x, p.y))
     }
 
+    private func recordScroll(_ event: NSEvent) {
+        // Momentum (the glide after the fingers lift) isn't the user scrolling.
+        guard event.momentumPhase.isEmpty else { return }
+        let factor = event.hasPreciseScrollingDeltas ? 1.0 : 10.0      // lines → roughly points
+        let dx = event.scrollingDeltaX * factor, dy = event.scrollingDeltaY * factor
+        guard dx != 0 || dy != 0 else { return }
+        scrolls.append(.init(t: Self.hostNow(), dx: dx, dy: dy))
+    }
+
+    private func recordKey(_ event: CGEvent) {
+        let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        // Held keys repeat; only a held ⌫ matters (it deletes more of the typed text).
+        if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 && code != 51 { return }
+        let flags = event.flags
+        var mods = KeyMods()
+        if flags.contains(.maskShift) { mods.insert(.shift) }
+        if flags.contains(.maskControl) { mods.insert(.control) }
+        if flags.contains(.maskAlternate) { mods.insert(.option) }
+        if flags.contains(.maskCommand) { mods.insert(.command) }
+        let ns = NSEvent(cgEvent: event)
+        keys.append(.init(t: Self.hostNow(), code: code, mods: mods.rawValue,
+                          chars: ns?.characters ?? "", base: ns?.charactersIgnoringModifiers ?? ""))
+    }
+
     func makeRecording(firstFrameHostTime t0: Double) -> CursorRecording {
         CursorRecording(
             displayPointWidth: bounds.width,
             displayPointHeight: bounds.height,
             samples: samples.map { .init(t: $0.t - t0, x: $0.x, y: $0.y) },
-            clicks: clicks.map { .init(t: $0.t - t0, x: $0.x, y: $0.y, right: $0.right) })
+            clicks: clicks.map { .init(t: $0.t - t0, x: $0.x, y: $0.y, right: $0.right) },
+            scrolls: scrolls.map { .init(t: $0.t - t0, dx: $0.dx, dy: $0.dy) },
+            keys: keys.map { .init(t: $0.t - t0, code: $0.code, mods: $0.mods, chars: $0.chars, base: $0.base) })
+    }
+}
+
+/// The "record keystrokes" setting and the permission it needs (Input Monitoring).
+enum KeyCapture {
+    static let defaultsKey = "keysEnabled"
+    private static let askedKey = "keysPermissionAsked"
+
+    /// On unless switched off; it only takes effect once macOS allows it.
+    static var isEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: defaultsKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: defaultsKey) }
+    }
+    static var isAllowed: Bool { CGPreflightListenEventAccess() }
+    static var isActive: Bool { isEnabled && isAllowed }
+    static var wasAsked: Bool { UserDefaults.standard.bool(forKey: askedKey) }
+
+    /// Shows macOS' permission prompt the first time, the Input Monitoring settings after that.
+    static func requestAccess() {
+        let askedBefore = wasAsked
+        UserDefaults.standard.set(true, forKey: askedKey)
+        if !CGRequestListenEventAccess() && askedBefore,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+/// Listens (read-only) to key presses in every app. Needs the Input Monitoring
+/// permission; keys typed while macOS Secure Input is on (password fields)
+/// never arrive here.
+@MainActor
+final class KeyTap {
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private let onKey: (CGEvent) -> Void
+
+    init(onKey: @escaping (CGEvent) -> Void) { self.onKey = onKey }
+
+    func start() -> Bool {
+        guard tap == nil else { return true }
+        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: mask,
+            callback: { _, type, event, refcon in
+                if let refcon {
+                    let me = Unmanaged<KeyTap>.fromOpaque(refcon).takeUnretainedValue()
+                    MainActor.assumeIsolated { me.handle(type, event) }
+                }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        self.tap = tap
+        self.source = source
+        return true
+    }
+
+    func stop() {
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        tap = nil
+        source = nil
+    }
+
+    private func handle(_ type: CGEventType, _ event: CGEvent) {
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+        case .keyDown:
+            onKey(event)
+        default:
+            break
+        }
     }
 }

@@ -561,6 +561,13 @@ struct CaptureToolbarView: View {
                           selected: false, dimmed: !recorder.micEnabled) { recorder.micEnabled.toggle() }
             ToolbarButton(symbol: "timer", label: recorder.countdownEnabled ? "3s timer" : "No timer",
                           selected: false, dimmed: !recorder.countdownEnabled) { recorder.countdownEnabled.toggle() }
+            ToolbarButton(symbol: "keyboard",
+                          label: recorder.keysNeedPermission ? "Allow keys" : recorder.recordsKeys ? "Keys on" : "Keys off",
+                          selected: false, dimmed: !recorder.recordsKeys && !recorder.keysNeedPermission,
+                          warning: recorder.keysNeedPermission) { recorder.toggleKeys() }
+                .help(recorder.keysNeedPermission
+                      ? "EZRec needs the Input Monitoring permission to record keystrokes — click to allow it"
+                      : "Record keystrokes so the video can show them (you choose what to show when editing)")
 
             Divider().frame(height: 40).padding(.horizontal, 6)
 
@@ -596,6 +603,8 @@ private struct ToolbarButton: View {
     let label: String
     let selected: Bool
     var dimmed = false
+    /// Shows a small orange badge (something needs attention).
+    var warning = false
     let action: () -> Void
 
     var body: some View {
@@ -603,6 +612,14 @@ private struct ToolbarButton: View {
             VStack(spacing: 3) {
                 Image(systemName: symbol).font(.system(size: 18))
                     .frame(height: 22)
+                    .overlay(alignment: .topTrailing) {
+                        if warning {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white, .orange)
+                                .offset(x: 7, y: -4)
+                        }
+                    }
                 Text(label).font(.system(size: 10.5, weight: .medium))
             }
             .frame(width: 76, height: 48)

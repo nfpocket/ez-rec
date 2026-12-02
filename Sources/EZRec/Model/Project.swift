@@ -30,6 +30,25 @@ struct TimeRange: Codable, Hashable {
         }
         return result
     }
+
+    /// `ranges` with `r` taken out of them (ranges it splits become two).
+    static func subtracting(_ r: TimeRange, from ranges: [TimeRange]) -> [TimeRange] {
+        ranges.flatMap { p -> [TimeRange] in
+            if r.end <= p.start || r.start >= p.end { return [p] }
+            var out: [TimeRange] = []
+            if r.start > p.start { out.append(TimeRange(start: p.start, end: r.start)) }
+            if r.end < p.end { out.append(TimeRange(start: r.end, end: p.end)) }
+            return out
+        }
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// The stored value, or `fallback` when the key is missing — files written by
+    /// older versions of EZRec keep opening after new settings are added.
+    func value<T: Decodable>(_ key: Key, or fallback: T) -> T {
+        (try? decodeIfPresent(T.self, forKey: key)) ?? fallback
+    }
 }
 
 struct RGBA: Codable, Hashable {
@@ -87,6 +106,23 @@ struct CursorStyle: Codable, Hashable {
     var highlight = true
     /// Ripple + small "press" animation on clicks.
     var clickEffect = true
+    /// A small badge next to the pointer while scrolling, pointing the way you scroll.
+    var scrollEffect = true
+}
+
+extension CursorStyle {
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        visible = c.value(.visible, or: visible)
+        shape = c.value(.shape, or: shape)
+        color = c.value(.color, or: color)
+        size = c.value(.size, or: size)
+        smoothing = c.value(.smoothing, or: smoothing)
+        highlight = c.value(.highlight, or: highlight)
+        clickEffect = c.value(.clickEffect, or: clickEffect)
+        scrollEffect = c.value(.scrollEffect, or: scrollEffect)
+    }
 }
 
 enum CaptionPosition: String, Codable, CaseIterable, Identifiable {
@@ -185,10 +221,35 @@ struct Project: Codable {
     var silence = SilenceSettings()
     var captionLanguage: String = Locale.current.identifier
 
+    var keys = KeystrokeStyle()
+    /// Source-time ranges whose keystrokes are left out of the video (passwords…).
+    var hiddenKeys: [TimeRange] = []
+
     var videoSize: CGSize { CGSize(width: videoWidth, height: videoHeight) }
 
     mutating func normalizeCuts() {
         cuts = TimeRange.merged(cuts, within: duration)
+    }
+}
+
+extension Project {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(title: try c.decode(String.self, forKey: .title),
+                  createdAt: try c.decode(Date.self, forKey: .createdAt),
+                  duration: try c.decode(Double.self, forKey: .duration),
+                  videoWidth: try c.decode(Int.self, forKey: .videoWidth),
+                  videoHeight: try c.decode(Int.self, forKey: .videoHeight))
+        version = c.value(.version, or: version)
+        cuts = c.value(.cuts, or: cuts)
+        zooms = c.value(.zooms, or: zooms)
+        captions = c.value(.captions, or: captions)
+        cursor = c.value(.cursor, or: cursor)
+        captionStyle = c.value(.captionStyle, or: captionStyle)
+        silence = c.value(.silence, or: silence)
+        captionLanguage = c.value(.captionLanguage, or: captionLanguage)
+        keys = c.value(.keys, or: keys)
+        hiddenKeys = c.value(.hiddenKeys, or: hiddenKeys)
     }
 }
 
